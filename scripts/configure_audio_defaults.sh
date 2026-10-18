@@ -154,10 +154,58 @@ configure_aec_reference_sink() {
     return 1
 }
 
+unload_software_aec() {
+    local source_name="${JARVIS_SOFTWARE_AEC_SOURCE_NAME:-jarvis_aec_microphone}"
+    local sink_name="${JARVIS_SOFTWARE_AEC_SINK_NAME:-jarvis_aec_speaker}"
+    local module_id
+
+    while IFS= read -r module_id; do
+        [[ -n "$module_id" ]] || continue
+        pactl unload-module "$module_id" || true
+    done < <(
+        pactl list short modules \
+            | awk -v source="source_name=${source_name}" -v sink="sink_name=${sink_name}" \
+                '$2 == "module-echo-cancel" && (index($0, source) || index($0, sink)) { print $1 }'
+    )
+}
+
+configure_software_aec() {
+    local capture_source="$1"
+    local playback_sink="$2"
+    local source_name="${JARVIS_SOFTWARE_AEC_SOURCE_NAME:-jarvis_aec_microphone}"
+    local sink_name="${JARVIS_SOFTWARE_AEC_SINK_NAME:-jarvis_aec_speaker}"
+    local module_id
+
+    unload_software_aec
+
+    if module_id="$(pactl load-module module-echo-cancel \
+        aec_method=webrtc \
+        source_master="$capture_source" \
+        sink_master="$playback_sink" \
+        source_name="$source_name" \
+        sink_name="$sink_name" \
+        use_master_format=1 \
+        source_properties="device.description=Jarvis_AEC_Microphone" \
+        sink_properties="device.description=Jarvis_AEC_Speaker")"; then
+        pactl set-default-source "$source_name"
+        pactl set-default-sink "$sink_name"
+        log "Configured WebRTC software AEC: microphone=${source_name}, speaker=${sink_name}, capture=${capture_source}, playback=${playback_sink}, module=${module_id}"
+        return 0
+    fi
+
+    log_error "Failed to create the WebRTC software AEC pair; keeping hardware audio defaults"
+    return 1
+}
+
 if ! wait_for_pulse; then
     log_error "PipeWire/PulseAudio is not ready"
     exit 1
 fi
+
+# Tear down the outer software AEC layer before rebuilding its physical and
+# hardware-reference masters. Otherwise unloading a prior combined sink can
+# race with module-echo-cancel restoring an obsolete default sink.
+unload_software_aec
 
 default_source="${JARVIS_AUDIO_INPUT_NAME:-}"
 default_sink="${JARVIS_AUDIO_OUTPUT_NAME:-}"
@@ -240,5 +288,16 @@ if [[ "${JARVIS_ENABLE_HARDWARE_AEC:-1}" == "1" && -n "${effective_sink:-}" ]]; 
         configure_aec_reference_sink "$effective_sink" "$aec_reference_sink" || true
     else
         log_error "XVF3800 playback sink not found; hardware AEC has no far-end reference"
+    fi
+fi
+
+if [[ "${JARVIS_ENABLE_SOFTWARE_AEC:-1}" == "1" \
+    && -n "${effective_source:-}" \
+    && -n "${effective_sink:-}" ]]; then
+    software_aec_playback_sink="$(pactl get-default-sink 2>/dev/null || true)"
+    if [[ -n "$software_aec_playback_sink" ]]; then
+        configure_software_aec "$effective_source" "$software_aec_playback_sink" || true
+    else
+        log_error "Software AEC has no playback sink to use as a far-end reference"
     fi
 fi

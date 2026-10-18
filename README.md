@@ -19,6 +19,15 @@ At service startup, PipeWire creates a combined output sink. It mirrors bot audi
 to the DigiAMP+ and the ReSpeaker USB playback endpoint. The USB stream supplies
 the XVF3800's far-end reference, allowing its onboard AEC to remove speaker audio
 from microphone capture. Set `JARVIS_ENABLE_HARDWARE_AEC="0"` only for diagnostics.
+PipeWire also creates a WebRTC software echo-cancel sink/source pair on top of that
+hardware path. The satellite plays into `Jarvis_AEC_Speaker` and records from
+`Jarvis_AEC_Microphone`, so the exact outgoing signal is removed from microphone
+capture before it is streamed. Set `JARVIS_ENABLE_SOFTWARE_AEC="0"` only for
+diagnostics.
+As a second layer, microphone frames are replaced with silence while assistant audio
+is playing and for 350 ms afterward. This prevents residual echo from triggering
+Pipecat interruption detection. Set `JARVIS_PLAYBACK_MIC_MUTE_MS` to tune the tail;
+this intentionally disables barge-in while Jarvis is speaking.
 
 ## Pipecat server contract
 
@@ -59,4 +68,5 @@ sudo journalctl -u jarvis-satellite -f
 ```
 
 Relevant settings include explicit audio device names, input/output volume, XVF
-microphone gain, conversation timeout, LED disablement, and debug logging.
+microphone gain, playback microphone mute duration, conversation timeout, LED
+disablement, and debug logging.

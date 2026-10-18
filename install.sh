@@ -90,6 +90,12 @@ write_environment_file() {
         if ! grep -q '^JARVIS_AEC_REFERENCE_VOLUME=' /etc/default/jarvis-satellite; then
             echo 'JARVIS_AEC_REFERENCE_VOLUME="100%"' >> /etc/default/jarvis-satellite
         fi
+        if ! grep -q '^JARVIS_PLAYBACK_MIC_MUTE_MS=' /etc/default/jarvis-satellite; then
+            echo 'JARVIS_PLAYBACK_MIC_MUTE_MS="350"' >> /etc/default/jarvis-satellite
+        fi
+        if ! grep -q '^JARVIS_ENABLE_SOFTWARE_AEC=' /etc/default/jarvis-satellite; then
+            echo 'JARVIS_ENABLE_SOFTWARE_AEC="1"' >> /etc/default/jarvis-satellite
+        fi
         sed -i "s|^WAKE_MODEL=.*|WAKE_MODEL=\"${APP_DIR}/wakewords/hey_jarvis.json\"|" \
             /etc/default/jarvis-satellite
         return
@@ -104,10 +110,12 @@ PIPECAT_CONVERSATION_TIMEOUT="300"
 JARVIS_XVF_PATH="${APP_DIR}/respeaker_xvf3800/host_control/rpi_64bit/xvf_host"
 JARVIS_XVF_TRANSPORT="usb"
 JARVIS_INPUT_VOLUME="125%"
-JARVIS_OUTPUT_VOLUME="100%"
+JARVIS_OUTPUT_VOLUME="50%"
 JARVIS_XVF_MIC_GAIN="100"
 JARVIS_ENABLE_HARDWARE_AEC="1"
 JARVIS_AEC_REFERENCE_VOLUME="100%"
+JARVIS_ENABLE_SOFTWARE_AEC="1"
+JARVIS_PLAYBACK_MIC_MUTE_MS="350"
 # ENABLE_DEBUG="1"
 # AUDIO_INPUT_DEVICE="default"
 # AUDIO_OUTPUT_DEVICE="default"
@@ -244,6 +252,32 @@ configure_digiamp_overlay
 log "Configuring ReSpeaker device permissions"
 ensure_service_user_groups
 install_respeaker_udev_rule
+write_watchdog_units() {
+    # The XVF3800 can wedge its USB capture stream, most often at power-up, and the
+    # satellite is deaf until it is rebooted. Check soon after boot, then every minute.
+    chmod +x "${APP_DIR}/scripts/mic_watchdog.sh"
+    cat > /etc/systemd/system/jarvis-mic-watchdog.service <<EOF
+[Unit]
+Description=Jarvis microphone watchdog (recovers wedged XVF3800 capture)
+
+[Service]
+Type=oneshot
+ExecStart=${APP_DIR}/scripts/mic_watchdog.sh
+EOF
+    cat > /etc/systemd/system/jarvis-mic-watchdog.timer <<'EOF'
+[Unit]
+Description=Run Jarvis microphone watchdog periodically and after boot
+
+[Timer]
+# OnActiveSec covers a timer that starts late in boot; OnUnitInactiveSec repeats it.
+OnBootSec=60s
+OnActiveSec=40s
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+}
 
 log "Preparing runtime directories"
 mkdir -p "${STATE_DIR}"
@@ -265,11 +299,13 @@ chmod +x "${APP_DIR}/scripts/run_satellite.sh"
 chmod +x "${APP_DIR}/respeaker_xvf3800/host_control/rpi_64bit/xvf_host"
 write_environment_file
 write_service_file
+write_watchdog_units
 disable_legacy_services
 
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
+systemctl enable --now jarvis-mic-watchdog.timer
 
 log "Installation complete"
 log "Configure PIPECAT_SERVER_URL in /etc/default/jarvis-satellite"
