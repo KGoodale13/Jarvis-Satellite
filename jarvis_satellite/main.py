@@ -59,6 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--wake-cutoff",
+        type=float,
+        default=_env_float("JARVIS_WAKE_CUTOFF", 0.98),
+        help="Wake word probability needed to start a conversation (the model's own default is 0.97)",
+    )
+    parser.add_argument(
         "--capture-channel",
         type=int,
         default=int(os.environ.get("JARVIS_CAPTURE_CHANNEL", "0")),
@@ -137,7 +143,7 @@ async def main() -> None:
     )
     satellite = JarvisSatellite(
         audio=audio,
-        wake_detector=MicroWakeWordDetector(wake_model),
+        wake_detector=MicroWakeWordDetector(wake_model, cutoff=args.wake_cutoff),
         session=session,
         leds=leds,
         refractory_seconds=args.refractory_seconds,
