@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from queue import Queue
 from typing import Optional
 
@@ -12,6 +13,47 @@ import numpy as np
 import soundcard as sc
 
 _LOGGER = logging.getLogger(__name__)
+
+# How much microphone audio to hold while nothing is reading it. After the wake
+# word the conversation takes a second or more to connect, and everything said
+# in that window has to survive until the WebRTC track starts sending.
+CAPTURE_BACKLOG_SECONDS = 5.0
+
+
+class PlaybackMicGate:
+    """Track how long microphone audio should be suppressed during playback."""
+
+    def __init__(self, hangover_seconds: float) -> None:
+        self._hangover_seconds = max(0.0, hangover_seconds)
+        self._playback_until = 0.0
+        self._lock = threading.Lock()
+
+    def add_audio(self, duration_seconds: float, *, now: float | None = None) -> bool:
+        """Extend the playback window and return whether a new window started."""
+        current = time.monotonic() if now is None else now
+        duration = max(0.0, duration_seconds)
+        with self._lock:
+            was_active = current < self._playback_until + self._hangover_seconds
+            self._playback_until = max(current, self._playback_until) + duration
+            return not was_active
+
+    def active(self, *, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            return current < self._playback_until + self._hangover_seconds
+
+
+def _frame_has_sound(pcm: bytes, threshold: int = 512) -> bool:
+    """True if an assistant PCM16 frame carries real audio (not silence).
+
+    The WebRTC track delivers continuous frames (incl. silence/comfort noise)
+    for the whole call, so gating on every frame muted the mic for the entire
+    conversation. Only suppress while the assistant is actually making sound.
+    """
+    if not pcm:
+        return False
+    samples = np.frombuffer(pcm, dtype="<i2")
+    return bool(samples.size) and int(np.abs(samples).max()) > threshold
 
 
 class SoundCardAudio:
@@ -25,10 +67,19 @@ class SoundCardAudio:
         input_sample_rate: int,
         output_sample_rate: int,
         block_size: int,
+        playback_mic_mute_ms: float,
+        capture_channel: int | None = 0,
     ) -> None:
         self.input_sample_rate = input_sample_rate
         self.output_sample_rate = output_sample_rate
         self.block_size = block_size
+        # The XVF3800 sends its processed beam on the left channel and a raw AEC
+        # residual on the right. Letting PulseAudio downmix both into mono adds
+        # the noisy, clipping residual to the speech and wrecks transcription,
+        # so record just the processed channel. None keeps the old downmix.
+        self._capture_channels: int | list[int] = 1 if capture_channel is None else [capture_channel]
+        self._playback_mic_gate = PlaybackMicGate(playback_mic_mute_ms / 1000.0)
+        self._suppression_enabled = playback_mic_mute_ms > 0
         self._microphone = sc.get_microphone(input_device) if input_device else sc.default_microphone()
         self._speaker = sc.get_speaker(output_device) if output_device else sc.default_speaker()
         if self._microphone is None:
@@ -36,7 +87,8 @@ class SoundCardAudio:
         if self._speaker is None:
             raise RuntimeError("No playback device is available")
 
-        self.capture_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+        backlog_blocks = max(32, int(CAPTURE_BACKLOG_SECONDS * input_sample_rate / block_size))
+        self.capture_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=backlog_blocks)
         self._playback_queue: Queue[Optional[bytes]] = Queue(maxsize=64)
         self._stop = threading.Event()
         self._capture_thread: threading.Thread | None = None
@@ -56,11 +108,13 @@ class SoundCardAudio:
     def _capture(self, loop: asyncio.AbstractEventLoop) -> None:
         try:
             with self._microphone.recorder(
-                samplerate=self.input_sample_rate, channels=1, blocksize=self.block_size
+                samplerate=self.input_sample_rate, channels=self._capture_channels, blocksize=self.block_size
             ) as recorder:
                 while not self._stop.is_set():
                     samples = recorder.record(self.block_size).reshape(-1)
                     pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                    if self._suppression_enabled and self._playback_mic_gate.active():
+                        pcm = bytes(len(pcm))
                     loop.call_soon_threadsafe(self._enqueue_capture, pcm)
         except Exception:
             _LOGGER.exception("Audio capture stopped unexpectedly")
@@ -92,7 +146,18 @@ class SoundCardAudio:
                 "Pipecat output must be "
                 f"{self.output_sample_rate} Hz mono, received {sample_rate} Hz/{channels} channels"
             )
+        duration_seconds = len(pcm) / (sample_rate * channels * 2)
+        if self._suppression_enabled and _frame_has_sound(pcm) and self._playback_mic_gate.add_audio(duration_seconds):
+            self._drain_capture_queue()
         await asyncio.to_thread(self._playback_queue.put, pcm)
+
+    def _drain_capture_queue(self) -> None:
+        """Discard microphone audio captured just before assistant playback."""
+        while True:
+            try:
+                self.capture_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
 
     async def stop(self) -> None:
         self._stop.set()

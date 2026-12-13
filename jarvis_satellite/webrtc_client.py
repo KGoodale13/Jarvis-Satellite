@@ -10,10 +10,18 @@ from fractions import Fraction
 from urllib.request import Request, urlopen
 
 import av
+import numpy as np
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
 
 _LOGGER = logging.getLogger(__name__)
+
+# Audio queued while the connection came up (speech right after the wake word)
+# is sent this many times faster than real time until the track catches up, so
+# it reaches Pipecat promptly instead of delaying every later turn.
+CATCH_UP_SPEED = 4.0
+# More queued capture blocks than this counts as a backlog worth catching up.
+CATCH_UP_QUEUE_BLOCKS = 2
 
 
 class MicrophoneAudioTrack(MediaStreamTrack):
@@ -28,7 +36,7 @@ class MicrophoneAudioTrack(MediaStreamTrack):
         self._samples_per_frame = sample_rate // 50  # 20 ms
         self._buffer = bytearray()
         self._pts = 0
-        self._started_at: float | None = None
+        self._next_send_at: float | None = None
 
     async def recv(self) -> av.AudioFrame:
         frame_bytes = self._samples_per_frame * 2
@@ -39,11 +47,14 @@ class MicrophoneAudioTrack(MediaStreamTrack):
             self._buffer.extend(pcm)
 
         loop = asyncio.get_running_loop()
-        if self._started_at is None:
-            self._started_at = loop.time()
-        else:
-            target = self._started_at + (self._pts / self._sample_rate)
-            await asyncio.sleep(max(0.0, target - loop.time()))
+        now = loop.time()
+        if self._next_send_at is not None and self._next_send_at > now:
+            await asyncio.sleep(self._next_send_at - now)
+            now = self._next_send_at
+        step = self._samples_per_frame / self._sample_rate
+        if self._audio_queue.qsize() > CATCH_UP_QUEUE_BLOCKS:
+            step /= CATCH_UP_SPEED
+        self._next_send_at = now + step
 
         pcm = bytes(self._buffer[:frame_bytes])
         del self._buffer[:frame_bytes]
@@ -72,7 +83,10 @@ class SmallWebRTCSession:
         self.auth_token = auth_token
         self.input_sample_rate = input_sample_rate
         self.output_sample_rate = output_sample_rate
+        # Seconds without the assistant speaking before the satellite hangs up.
+        # Counted from the last reply, so an active conversation is never cut off.
         self.conversation_timeout = conversation_timeout
+        self._last_activity = 0.0
 
     async def run(
         self,
@@ -135,11 +149,7 @@ class SmallWebRTCSession:
             on_connected()
             _LOGGER.info("SmallWebRTC conversation connected (pc_id=%s)", answer.get("pc_id"))
 
-            if self.conversation_timeout > 0:
-                async with asyncio.timeout(self.conversation_timeout):
-                    await disconnected.wait()
-            else:
-                await disconnected.wait()
+            await self._wait_until_idle_or_disconnected(disconnected)
         finally:
             microphone.stop()
             for task in playback_tasks:
@@ -147,6 +157,22 @@ class SmallWebRTCSession:
             if playback_tasks:
                 await asyncio.gather(*playback_tasks, return_exceptions=True)
             await peer.close()
+
+    async def _wait_until_idle_or_disconnected(self, disconnected: asyncio.Event) -> None:
+        if self.conversation_timeout <= 0:
+            await disconnected.wait()
+            return
+        loop = asyncio.get_running_loop()
+        self._last_activity = loop.time()
+        while not disconnected.is_set():
+            remaining = self._last_activity + self.conversation_timeout - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            try:
+                async with asyncio.timeout(min(remaining, 1.0)):
+                    await disconnected.wait()
+            except TimeoutError:
+                pass
 
     async def run_with_timeout(self, *args, **kwargs) -> None:
         await self.run(*args, **kwargs)
@@ -186,9 +212,10 @@ class SmallWebRTCSession:
                     on_speaking()
                     first_frame = False
                 for frame in resampler.resample(incoming):
-                    await play_audio(
-                        frame.to_ndarray().tobytes(), self.output_sample_rate, 1
-                    )
+                    samples = frame.to_ndarray()
+                    if samples.size and int(np.abs(samples).max()) > 512:
+                        self._last_activity = asyncio.get_running_loop().time()
+                    await play_audio(samples.tobytes(), self.output_sample_rate, 1)
         except MediaStreamError:
             _LOGGER.info("Pipecat remote audio track ended")
 

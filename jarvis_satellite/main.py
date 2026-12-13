@@ -50,6 +50,34 @@ def _build_parser() -> argparse.ArgumentParser:
         default=int(os.environ.get("JARVIS_AUDIO_BLOCK_SIZE", "320")),
     )
     parser.add_argument(
+        "--playback-mic-mute-ms",
+        type=float,
+        default=_env_float("JARVIS_PLAYBACK_MIC_MUTE_MS", 350.0),
+        help=(
+            "Mute upstream microphone audio while assistant audio is playing and for "
+            "this many milliseconds afterward; set to 0 to disable suppression entirely (rely on AEC)"
+        ),
+    )
+    parser.add_argument(
+        "--wake-cutoff",
+        type=float,
+        default=_env_float("JARVIS_WAKE_CUTOFF", 0.98),
+        help="Wake word probability needed to start a conversation (the model's own default is 0.97)",
+    )
+    parser.add_argument(
+        "--capture-channel",
+        type=int,
+        default=int(os.environ.get("JARVIS_CAPTURE_CHANNEL", "0")),
+        help="Microphone channel to record (0 = XVF3800 processed beam); -1 downmixes all channels",
+    )
+    parser.add_argument(
+        "--wake-preroll-ms",
+        type=float,
+        default=_env_float("JARVIS_WAKE_PREROLL_MS", 300.0),
+        help="Resend this much audio from just before the wake decision so a command "
+        "spoken straight after 'Hey Jarvis' keeps its first word",
+    )
+    parser.add_argument(
         "--refractory-seconds",
         type=float,
         default=_env_float("REFRACTORY_SECONDS", 2.0),
@@ -58,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--conversation-timeout",
         type=float,
         default=_env_float("PIPECAT_CONVERSATION_TIMEOUT", 300.0),
-        help="Maximum WebSocket session length in seconds; 0 disables the limit",
+        help="Hang up after this many seconds without the assistant speaking; 0 never hangs up",
     )
     parser.add_argument("--xvf-path", default=os.environ.get("JARVIS_XVF_PATH"))
     parser.add_argument(
@@ -103,6 +131,8 @@ async def main() -> None:
         input_sample_rate=args.input_sample_rate,
         output_sample_rate=args.output_sample_rate,
         block_size=args.audio_block_size,
+        playback_mic_mute_ms=args.playback_mic_mute_ms,
+        capture_channel=None if args.capture_channel < 0 else args.capture_channel,
     )
     session = SmallWebRTCSession(
         server_url=args.server_url,
@@ -113,9 +143,10 @@ async def main() -> None:
     )
     satellite = JarvisSatellite(
         audio=audio,
-        wake_detector=MicroWakeWordDetector(wake_model),
+        wake_detector=MicroWakeWordDetector(wake_model, cutoff=args.wake_cutoff),
         session=session,
         leds=leds,
         refractory_seconds=args.refractory_seconds,
+        wake_preroll_bytes=int(args.wake_preroll_ms / 1000.0 * args.input_sample_rate) * 2,
     )
     await satellite.run()
